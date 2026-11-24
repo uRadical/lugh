@@ -1,12 +1,11 @@
 # github.com/corazawaf/coraza-coreruleset/v4 v4.16.0
 ## explicit; go 1.23
 github.com/corazawaf/coraza-coreruleset/v4
-# github.com/corazawaf/coraza/v3 v3.3.3
-## explicit; go 1.23.0
+# github.com/corazawaf/coraza/v3 v3.8.1
+## explicit; go 1.25.0
 github.com/corazawaf/coraza/v3
 github.com/corazawaf/coraza/v3/collection
 github.com/corazawaf/coraza/v3/debuglog
-github.com/corazawaf/coraza/v3/experimental
 github.com/corazawaf/coraza/v3/experimental/plugins/macro
 github.com/corazawaf/coraza/v3/experimental/plugins/plugintypes
 github.com/corazawaf/coraza/v3/internal/actions
@@ -29,19 +28,51 @@ github.com/corazawaf/coraza/v3/internal/url
 github.com/corazawaf/coraza/v3/internal/variables
 github.com/corazawaf/coraza/v3/types
 github.com/corazawaf/coraza/v3/types/variables
-# github.com/corazawaf/libinjection-go v0.2.2
-## explicit; go 1.17
+# github.com/corazawaf/libinjection-go v0.3.3
+## explicit; go 1.24.6
 github.com/corazawaf/libinjection-go
 # github.com/fsnotify/fsnotify v1.9.0
 ## explicit; go 1.17
 github.com/fsnotify/fsnotify
 github.com/fsnotify/fsnotify/internal
-# github.com/magefile/mage v1.15.1-0.20250615140142-78acbaf2e3ae
-## explicit; go 1.12
+# github.com/goccy/go-json v0.10.5
+## explicit; go 1.19
+github.com/goccy/go-json
+github.com/goccy/go-json/internal/decoder
+github.com/goccy/go-json/internal/encoder
+github.com/goccy/go-json/internal/encoder/vm
+github.com/goccy/go-json/internal/encoder/vm_color
+github.com/goccy/go-json/internal/encoder/vm_color_indent
+github.com/goccy/go-json/internal/encoder/vm_indent
+github.com/goccy/go-json/internal/errors
+github.com/goccy/go-json/internal/runtime
+# github.com/goccy/go-yaml v1.19.2
+## explicit; go 1.21.0
+github.com/goccy/go-yaml
+github.com/goccy/go-yaml/ast
+github.com/goccy/go-yaml/internal/errors
+github.com/goccy/go-yaml/internal/format
+github.com/goccy/go-yaml/lexer
+github.com/goccy/go-yaml/parser
+github.com/goccy/go-yaml/printer
+github.com/goccy/go-yaml/scanner
+github.com/goccy/go-yaml/token
+# github.com/gotnospirit/makeplural v0.0.0-20180622080156-a5f48d94d976
+## explicit
+github.com/gotnospirit/makeplural/plural
+# github.com/gotnospirit/messageformat v0.0.0-20221001023931-dfe49f1eb092
+## explicit; go 1.18
+github.com/gotnospirit/messageformat
+# github.com/kaptinlin/go-i18n v0.1.4
+## explicit; go 1.23.0
+github.com/kaptinlin/go-i18n
+# github.com/kaptinlin/jsonschema v0.4.6
+## explicit; go 1.23.0
+github.com/kaptinlin/jsonschema
+# github.com/magefile/mage v1.17.0
+## explicit; go 1.18
 github.com/magefile/mage/mg
 github.com/magefile/mage/sh
-# github.com/montanaflynn/stats v0.7.1
-## explicit; go 1.13
 # github.com/petar-dambovaliev/aho-corasick v0.0.0-20250424160509-463d218d4745
 ## explicit; go 1.15
 github.com/petar-dambovaliev/aho-corasick
@@ -60,19 +91,25 @@ github.com/valllabh/ocsf-schema-golang/ocsf/v1_2_0/events/application
 github.com/valllabh/ocsf-schema-golang/ocsf/v1_2_0/events/application/enums
 github.com/valllabh/ocsf-schema-golang/ocsf/v1_2_0/objects
 github.com/valllabh/ocsf-schema-golang/ocsf/v1_2_0/objects/enums
-# golang.org/x/net v0.42.0
-## explicit; go 1.23.0
+# golang.org/x/net v0.58.0
+## explicit; go 1.25.0
 golang.org/x/net/html
 golang.org/x/net/html/atom
-# golang.org/x/sync v0.16.0
-## explicit; go 1.23.0
+# golang.org/x/sync v0.22.0
+## explicit; go 1.25.0
 golang.org/x/sync/singleflight
-# golang.org/x/sys v0.34.0
-## explicit; go 1.23.0
+# golang.org/x/sys v0.47.0
+## explicit; go 1.25.0
 golang.org/x/sys/unix
 golang.org/x/sys/windows
-# google.golang.org/protobuf v1.36.6
-## explicit; go 1.22
+# golang.org/x/text v0.41.0
+## explicit; go 1.25.0
+golang.org/x/text/internal/language
+golang.org/x/text/internal/language/compact
+golang.org/x/text/internal/tag
+golang.org/x/text/language
+# google.golang.org/protobuf v1.36.11
+## explicit; go 1.23
 google.golang.org/protobuf/encoding/prototext
 google.golang.org/protobuf/encoding/protowire
 google.golang.org/protobuf/internal/descfmt
