@@ -67,4 +67,5 @@ waf:
   # paranoia_level: 1                # 1 (fewest false positives) to 4 (strictest)
   # anomaly_threshold: 5             # inbound score that blocks; 5 is one critical match
   # exclude_rules: []                # rule IDs or ranges turned off everywhere
+  # allowed_methods: [GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS]
   # custom_rules_path: /etc/lugh/rules   # *.conf files, reloaded when they change

@@ -566,3 +566,52 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Errorf("waf mode %q", c.WAF.Mode)
 	}
 }
+
+// An API's writes get through the WAF by default: the rule set's own policy (GET, HEAD, POST and
+// OPTIONS) would block every PUT, which is what broke a host application's pushes in production.
+func TestWAFAllowsAPIMethodsByDefault(t *testing.T) {
+	p := wafProxy(t, crsWAF(t, WAFSettings{}), LocationConfig{Path: "/"})
+	send := func(method string) int {
+		r := httptest.NewRequest(method, "http://bingo.test/api/v2/rooms/ABCDE/state", strings.NewReader(`{"round":1,"called":["Song"]}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("User-Agent", "MusicBingo/1.0")
+		r.Header.Set("Accept", "application/json")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
+		if code := send(method); code != http.StatusOK {
+			t.Errorf("%s: %d, want 200", method, code)
+		}
+	}
+	if code := send("PROPFIND"); code != http.StatusForbidden {
+		t.Errorf("PROPFIND: %d, want 403", code)
+	}
+}
+
+func TestWAFAllowedMethodsSetting(t *testing.T) {
+	p := wafProxy(t, crsWAF(t, WAFSettings{AllowedMethods: []string{"GET", "HEAD", "POST"}}), LocationConfig{Path: "/"})
+	r := httptest.NewRequest(http.MethodPut, "http://bingo.test/x", strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("User-Agent", "MusicBingo/1.0")
+	r.Header.Set("Accept", "*/*")
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("PUT with only GET, HEAD and POST allowed: %d, want 403", w.Code)
+	}
+
+	for _, bad := range [][]string{{"put"}, {"PU T"}, {"GET'"}, {""}} {
+		c := Config{WAF: WAFSettings{Enabled: true, AllowedMethods: bad}, Locations: []LocationConfig{{Path: "/", ProxyPass: "http://x"}}}
+		c.applyDefaults()
+		if err := c.validate(); err == nil {
+			t.Errorf("allowed_methods %q accepted", bad)
+		}
+	}
+	c := Config{Locations: []LocationConfig{{Path: "/", ProxyPass: "http://x"}}}
+	c.applyDefaults()
+	if !slices.Equal(c.WAF.AllowedMethods, defaultAllowedMethods) {
+		t.Errorf("default allowed methods %v", c.WAF.AllowedMethods)
+	}
+}

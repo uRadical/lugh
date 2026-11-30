@@ -126,7 +126,10 @@ func TestCoreRuleSet(t *testing.T) {
 
 	captureLogs(t) // every test request is logged as a match; keep that out of the output
 
-	waf, err := initializeWAFWithSetup(WAFSettings{Enabled: true, Mode: "detect", ParanoiaLevel: 4}, defaultMaxBodyBytes, crsTestSetup)
+	// The rule set's own method policy, which its tests are written against (lugh's default adds
+	// PUT, PATCH and DELETE).
+	settings := WAFSettings{Enabled: true, Mode: "detect", ParanoiaLevel: 4, AllowedMethods: []string{"GET", "HEAD", "POST", "OPTIONS"}}
+	waf, err := initializeWAFWithSetup(settings, defaultMaxBodyBytes, crsTestSetup)
 	if err != nil {
 		t.Fatal(err)
 	}

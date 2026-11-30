@@ -61,6 +61,14 @@ func initializeWAFWithSetup(settings WAFSettings, maxBody int64, setup string) (
 	if settings.AnomalyThreshold == 0 {
 		settings.AnomalyThreshold = 5
 	}
+	if len(settings.AllowedMethods) == 0 {
+		settings.AllowedMethods = defaultAllowedMethods
+	}
+	for _, m := range settings.AllowedMethods {
+		if !validMethod(m) {
+			return nil, fmt.Errorf("waf: %q is not an HTTP method", m)
+		}
+	}
 	wafConfig := coraza.NewWAFConfig().
 		// Errors only: at its default level the Core Rule Set logs several warnings for
 		// every ordinary request, which would bury everything else in the journal.
@@ -84,9 +92,10 @@ func initializeWAFWithSetup(settings WAFSettings, maxBody int64, setup string) (
 	Include @crs-setup.conf.example
 	SecAction "id:900000,phase:1,pass,nolog,setvar:tx.blocking_paranoia_level=%d"
 	SecAction "id:900110,phase:1,pass,nolog,setvar:tx.inbound_anomaly_score_threshold=%d"
+	SecAction "id:900200,phase:1,pass,nolog,setvar:'tx.allowed_methods=%s'"
 	%s
 	Include @owasp_crs/*.conf
-	`, engine, settings.ParanoiaLevel, settings.AnomalyThreshold, setup)
+	`, engine, settings.ParanoiaLevel, settings.AnomalyThreshold, strings.Join(settings.AllowedMethods, " "), setup)
 	for _, r := range settings.ExcludeRules {
 		directives += "SecRuleRemoveById " + r.String() + "\n"
 	}

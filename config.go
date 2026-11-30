@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -247,7 +248,16 @@ type WAFSettings struct {
 	// AnomalyThreshold is the inbound anomaly score at which a request is blocked. Default 5:
 	// one critical match. Raise it to tolerate more matches per request.
 	AnomalyThreshold int `yaml:"anomaly_threshold"`
+
+	// AllowedMethods are the HTTP methods the rule set lets through (rule 911100 scores anything
+	// else as an attack). Default: GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS — what APIs
+	// use. The rule set's own default leaves out PUT, PATCH and DELETE, which blocks most APIs'
+	// writes. Each backend still answers methods it doesn't serve with its own 405.
+	AllowedMethods []string `yaml:"allowed_methods"`
 }
+
+// defaultAllowedMethods are the methods the WAF lets through unless configured otherwise.
+var defaultAllowedMethods = []string{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
 
 // ruleRange is a rule ID or an inclusive range of them. In YAML: 942100 or "942100-942199".
 type ruleRange struct{ start, end int }
@@ -350,6 +360,9 @@ func (c *Config) applyDefaults() {
 	if c.WAF.AnomalyThreshold == 0 {
 		c.WAF.AnomalyThreshold = 5
 	}
+	if len(c.WAF.AllowedMethods) == 0 {
+		c.WAF.AllowedMethods = slices.Clone(defaultAllowedMethods)
+	}
 	if t := c.Server.TLS; t != nil && t.ACME != nil {
 		if t.ACME.CacheDir == "" {
 			t.ACME.CacheDir = defaultACMECacheDir
@@ -424,6 +437,11 @@ func (c *Config) validate() error {
 	}
 	if c.WAF.AnomalyThreshold < 1 {
 		add("waf.anomaly_threshold: must be positive")
+	}
+	for _, m := range c.WAF.AllowedMethods {
+		if !validMethod(m) {
+			add("waf.allowed_methods: %q is not an HTTP method (capital letters, such as PUT)", m)
+		}
 	}
 	if c.Server.ShutdownTimeout < 0 {
 		add("server.shutdown_timeout: must not be negative")
@@ -543,6 +561,20 @@ func (c *Config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// validMethod is an HTTP method as the rule set compares them: capital letters only. That also
+// keeps it safe to place in the rule set's own configuration.
+func validMethod(m string) bool {
+	if m == "" || len(m) > 20 {
+		return false
+	}
+	for _, c := range m {
+		if c < 'A' || c > 'Z' {
+			return false
+		}
+	}
+	return true
 }
 
 // acmeDomainsFromHosts lists every exact host name the locations serve, in order, once each.

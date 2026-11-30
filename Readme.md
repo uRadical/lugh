@@ -187,6 +187,9 @@ Requests over a limit get `429 Too Many Requests` with `Retry-After`.
 - `anomaly_threshold`: the inbound anomaly score at which a request is blocked. Default 5, which one critical match
   reaches. Raising it tolerates more matches per request.
 - `exclude_rules`: rule IDs, or inclusive ranges such as `"942100-942199"`, turned off everywhere.
+- `allowed_methods`: HTTP methods let through. Default `GET`, `HEAD`, `POST`, `PUT`, `PATCH`, `DELETE`,
+  `OPTIONS`. The rule set's own default leaves out `PUT`, `PATCH` and `DELETE` and so blocks most APIs' writes
+  (rule 911100). Each backend still answers methods it doesn't serve with its own 405.
 - `custom_rules_path`: a directory of Coraza (ModSecurity-syntax) `.conf` files loaded after the rule set. It is
   watched: changes are picked up, and a file that fails to compile is logged while the previous rules stay in force.
   See [examples/rules/custom.conf](examples/rules/custom.conf).
