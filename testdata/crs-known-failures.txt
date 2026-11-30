@@ -1,0 +1,23 @@
+# Core Rule Set regression tests that fail through lugh, as rule-test, each with its reason.
+# LUGH_CRS_WRITE_KNOWN=1 regenerates the list (without reasons; put them back). See crs_test.go.
+#
+# net/http answers these itself; they never reach lugh or the backend.
+920100-3   # OPTIONS * : net/http answers it
+920300-2   # OPTIONS * : net/http answers it
+920100-4   # CONNECT: net/http answers it (no CONNECT support in lugh)
+920100-5   # CONNECT: as above
+920180-4   # HTTP/2.0 on a plain connection: refused with 505
+920280-3   # HTTP/0.9: refused with 505
+920430-3   # HTTP/0.9: refused with 505
+920430-4   # "HTTP/2" request line: refused with 400
+920430-9   # HTTP/0.8: refused with 505
+#
+# Expect an Apache status code; the rule itself matches (as Coraza's own overrides note).
+920100-8   # colon in the path: Go allows it; Apache answers 400
+920274-1   # Apache answers 400
+920610-2   # raw fragment in the URI: Apache answers 400
+#
+# Differences in how Go parses requests.
+920290-4   # empty Host header: Go reports it the same as a missing one, so 920280 matches instead
+920400-2   # multipart body with bare \n line endings, sized differently than by httpd
+920620-1   # two Content-Type headers: httpd joins them, Go keeps both, so the rule (correctly) matches

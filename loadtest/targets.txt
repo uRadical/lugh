@@ -1,0 +1,21 @@
+GET http://127.0.0.1:18080/api/v2/rooms/K7Q2M/me
+User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15
+Accept: application/json
+Cookie: player=8c1f2a9e-4b7d-4c1e-9a3f-2d6b8e0c5f71
+
+GET http://127.0.0.1:18080/api/v2/rooms/K7Q2M/me
+User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15
+Accept: application/json
+Cookie: player=8c1f2a9e-4b7d-4c1e-9a3f-2d6b8e0c5f71
+
+GET http://127.0.0.1:18080/api/v2/rooms/K7Q2M/me
+User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15
+Accept: application/json
+Cookie: player=8c1f2a9e-4b7d-4c1e-9a3f-2d6b8e0c5f71
+
+POST http://127.0.0.1:18080/api/v2/rooms/K7Q2M/cards/3/dab
+User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15
+Accept: application/json
+Content-Type: application/json
+Cookie: player=8c1f2a9e-4b7d-4c1e-9a3f-2d6b8e0c5f71
+@dab.json

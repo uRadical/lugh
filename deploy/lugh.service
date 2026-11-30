@@ -1,0 +1,55 @@
+# systemd unit for lugh. Install the binary to /usr/local/bin/lugh and the configuration to
+# /etc/lugh/config.yaml, then: useradd --system --no-create-home lugh && systemctl enable --now lugh
+[Unit]
+Description=lugh reverse proxy and WAF
+Documentation=https://github.com/uRadical/lugh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lugh
+Group=lugh
+ExecStartPre=/usr/local/bin/lugh -config /etc/lugh/config.yaml -check
+ExecStart=/usr/local/bin/lugh -config /etc/lugh/config.yaml
+# SIGHUP reloads configuration, certificates and rules without dropping connections. Check the
+# file first: a reload that fails is logged and ignored, which systemctl wouldn't show.
+ExecReload=/usr/local/bin/lugh -config /etc/lugh/config.yaml -check
+ExecReload=/bin/kill -HUP $MAINPID
+# SIGTERM drains for server.shutdown_timeout (10 s by default); allow a little beyond it.
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=2
+
+# Ports 80 and 443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# /var/lib/lugh (ACME certificates and account key) and /etc/lugh, owned by the right user.
+StateDirectory=lugh
+StateDirectoryMode=0700
+ConfigurationDirectory=lugh
+LimitNOFILE=65536
+
+# Sandboxing: lugh needs the network, its state directory, and to read its configuration.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

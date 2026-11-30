@@ -35,50 +35,16 @@ func setupBackend(payload []byte) *httptest.Server {
 }
 
 // setupProxy creates a Lugh proxy with or without WAF
-func setupProxy(backend *httptest.Server, enableWAF bool) *httptest.Server {
-	// Create proxy config
+func setupProxy(b testing.TB, backend *httptest.Server, enableWAF bool) *httptest.Server {
 	config := Config{
-		Server: struct {
-			Listen string `yaml:"listen"`
-		}{
-			Listen: "localhost:0",
-		},
-		Locations: []struct {
-			Path      string `yaml:"path"`
-			ProxyPass string `yaml:"proxy_pass"`
-			RateLimit struct {
-				RequestsPerSecond int `yaml:"requests_per_second"`
-				Burst             int `yaml:"burst"`
-			} `yaml:"rate_limit"`
-		}{
-			{
-				Path:      "/api",
-				ProxyPass: backend.URL,
-				RateLimit: struct {
-					RequestsPerSecond int `yaml:"requests_per_second"`
-					Burst             int `yaml:"burst"`
-				}{
-					RequestsPerSecond: 1000, // High limit to avoid affecting benchmarks
-					Burst:             1000,
-				},
-			},
-		},
-		WAF: struct {
-			Enabled         bool   `yaml:"enabled"`
-			CustomRulesPath string `yaml:"custom_rules_path"`
-		}{
-			Enabled:         enableWAF,
-			CustomRulesPath: "",
-		},
-	}
-
-	// Initialize rate limiters
-	rateLimiters = make(map[string]*RateLimiter)
-	for _, location := range config.Locations {
-		rateLimiters[location.Path] = NewRateLimiter(
-			location.RateLimit.RequestsPerSecond,
-			location.RateLimit.Burst,
-		)
+		Server: ServerConfig{Listen: "localhost:0"},
+		Locations: []LocationConfig{{
+			Path:      "/api",
+			ProxyPass: backend.URL,
+			// High limit to avoid affecting benchmarks
+			RateLimit: RateLimitConfig{RequestsPerSecond: 1000, Burst: 1000},
+		}},
+		WAF: WAFSettings{Enabled: enableWAF},
 	}
 
 	// Initialize WAF if enabled
@@ -97,8 +63,7 @@ func setupProxy(backend *httptest.Server, enableWAF bool) *httptest.Server {
 	}
 
 	// Create and return proxy server
-	proxyHandler := createProxyHandler(config, waf)
-	return httptest.NewServer(proxyHandler)
+	return httptest.NewServer(newTestHandler(b, config, waf))
 }
 
 // benchmarkRequest performs a single request and returns the response
@@ -118,7 +83,7 @@ func BenchmarkSmallNoWAF(b *testing.B) {
 	backend := setupBackend(smallPayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, false)
+	proxy := setupProxy(b, backend, false)
 	defer proxy.Close()
 
 	b.ResetTimer()
@@ -132,7 +97,7 @@ func BenchmarkSmallWithWAF(b *testing.B) {
 	backend := setupBackend(smallPayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, true)
+	proxy := setupProxy(b, backend, true)
 	defer proxy.Close()
 
 	b.ResetTimer()
@@ -146,7 +111,7 @@ func BenchmarkMediumNoWAF(b *testing.B) {
 	backend := setupBackend(mediumPayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, false)
+	proxy := setupProxy(b, backend, false)
 	defer proxy.Close()
 
 	b.ResetTimer()
@@ -160,7 +125,7 @@ func BenchmarkMediumWithWAF(b *testing.B) {
 	backend := setupBackend(mediumPayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, true)
+	proxy := setupProxy(b, backend, true)
 	defer proxy.Close()
 
 	b.ResetTimer()
@@ -174,7 +139,7 @@ func BenchmarkLargeNoWAF(b *testing.B) {
 	backend := setupBackend(largePayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, false)
+	proxy := setupProxy(b, backend, false)
 	defer proxy.Close()
 
 	b.ResetTimer()
@@ -188,7 +153,7 @@ func BenchmarkLargeWithWAF(b *testing.B) {
 	backend := setupBackend(largePayload)
 	defer backend.Close()
 
-	proxy := setupProxy(backend, true)
+	proxy := setupProxy(b, backend, true)
 	defer proxy.Close()
 
 	b.ResetTimer()

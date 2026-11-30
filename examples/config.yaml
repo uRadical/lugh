@@ -1,0 +1,70 @@
+# Example lugh configuration. Every setting is shown; the commented values are the defaults.
+# Check a file without starting: lugh -config examples/config.yaml -check
+
+server:
+  listen: ":80"
+  # admin_listen: "localhost:6060"   # /metrics, /healthz and pprof; "" turns it off. Never public.
+  # trusted_proxies: []              # CIDRs or IPs of a load balancer in front, if any
+  # max_body_bytes: 10485760         # 10 MiB; negative for no limit
+  # body_read_timeout: 1m
+  # shutdown_timeout: 10s
+  # log_format: text                 # or json
+  # access_log: false                # one line per request
+  # compression:                     # gzip text responses; off by default (see BREACH in the README)
+  #   enabled: true
+  #   level: 5                       # 1 fastest .. 9 smallest
+  #   min_bytes: 1024
+  #   types: []                      # default: HTML, CSS, JS, JSON, XML, SVG, text, fonts...
+  # debug: false
+
+  tls:                               # leave out when a load balancer terminates TLS
+    listen: ":443"
+    redirect_http: true              # plain HTTP gets a redirect (ACME challenges excepted)
+    # min_version: "1.2"             # or "1.3"
+    # hsts_max_age: 8760h            # only once HTTPS works for every name served
+
+    acme:                            # certificates from Let's Encrypt, obtained and renewed by lugh
+      email: ops@example.com
+      # domains: []                  # default: every exact name in the locations' hosts
+      # cache_dir: /var/lib/lugh/acme
+      # directory_url: https://acme-staging-v02.api.letsencrypt.org/directory   # while testing
+
+    # certificates:                  # and/or certificate files, for names ACME doesn't cover
+    #   - cert_file: /etc/lugh/tls/example.org.crt
+    #     key_file: /etc/lugh/tls/example.org.key
+
+locations:
+  - hosts: [example.com, www.example.com]
+    path: /api
+    backends: ["http://10.0.0.11:3000", "http://10.0.0.12:3000"]   # or proxy_pass: for one
+    health_check:
+      path: /healthz
+      # interval: 5s
+      # timeout: 2s
+      # healthy_after: 2
+      # unhealthy_after: 3
+    rate_limit:
+      requests_per_second: 1000      # shared by all clients: protects the backend
+      burst: 2000
+      per_ip:                        # a backstop against one abusive address; set it well above
+        requests_per_second: 200     # what a crowd behind one NAT (a venue, an office) needs
+        burst: 400
+    waf:
+      exclude_rules: []              # rule IDs or "942100-942199" ranges skipped here only
+    # compress: false                # opt this location out of server.compression
+
+  - hosts: [example.com, www.example.com]
+    path: /
+    proxy_pass: "http://10.0.0.20:8080"
+
+  - name: default                    # every other host
+    path: /
+    proxy_pass: "http://10.0.0.20:8080"
+
+waf:
+  enabled: true
+  # mode: block                      # or detect: rules run and matches are logged, nothing blocked
+  # paranoia_level: 1                # 1 (fewest false positives) to 4 (strictest)
+  # anomaly_threshold: 5             # inbound score that blocks; 5 is one critical match
+  # exclude_rules: []                # rule IDs or ranges turned off everywhere
+  # custom_rules_path: /etc/lugh/rules   # *.conf files, reloaded when they change

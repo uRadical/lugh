@@ -1,0 +1,98 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # weekly: new vulnerabilities, longer fuzzing
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l $(git ls-files '*.go' | grep -v '^vendor/'))
+          if [ -n "$unformatted" ]; then echo "not gofmt'd:"; echo "$unformatted"; exit 1; fi
+      - name: vendor matches go.mod
+        run: go mod vendor && git diff --exit-code -- vendor go.mod go.sum
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: cross-compile
+        run: |
+          for target in linux/amd64 linux/arm64 windows/amd64 darwin/arm64; do
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build -o /dev/null . || exit 1
+          done
+
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  core-rule-set:
+    # The rule set's own regression tests, replayed through lugh (see crs_test.go).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: fetch the tests for the vendored rule set
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/corazawaf/coraza-coreruleset/v4)
+          mkdir -p "$RUNNER_TEMP/crs"
+          curl -fsSL "https://github.com/coreruleset/coreruleset/archive/refs/tags/${version}.tar.gz" | tar xz -C "$RUNNER_TEMP/crs" --strip-components=1
+      - run: go test -run TestCoreRuleSet -count=1 -v .
+        env:
+          LUGH_CRS_TESTS: ${{ runner.temp }}/crs/tests/regression
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: fuzz each target
+        run: |
+          time=30s
+          if [ "${{ github.event_name }}" = schedule ]; then time=10m; fi
+          for target in $(grep -oE '^func (Fuzz[A-Za-z]+)' fuzz_test.go | cut -d' ' -f2); do
+            go test -run '^$' -fuzz "^${target}\$" -fuzztime "$time" . || exit 1
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-failures
+          path: testdata/fuzz
+
+  acme:
+    # A real certificate order against Pebble, Let's Encrypt's test CA (see acme_pebble_test.go).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: start Pebble
+        run: |
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.8.0 github.com/letsencrypt/pebble/v2/cmd/pebble-challtestsrv@v2.8.0
+          src=$(go env GOMODCACHE)/github.com/letsencrypt/pebble/v2@v2.8.0
+          echo "LUGH_PEBBLE=$src" >> "$GITHUB_ENV"
+          cd "$src"
+          pebble-challtestsrv -defaultIPv4 127.0.0.1 -defaultIPv6 "" -http01 "" -https01 "" -tlsalpn01 "" -doh "" &
+          PEBBLE_VA_NOSLEEP=1 pebble -config test/config/pebble-config.json -dnsserver 127.0.0.1:8053 &
+          sleep 3
+      - run: go test -run TestACMEWithPebble -count=1 -v .

@@ -1,536 +1,363 @@
+// Lugh is a reverse proxy with a WAF (Coraza and the OWASP Core Rule Set), rate limiting and TLS
+// termination.
+//
+// Signals: SIGTERM or SIGINT shuts down gracefully; SIGHUP reloads the configuration file, and
+// with it the TLS certificates, without dropping open connections.
 package main
 
 import (
-	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"log"
-	"net"
+	"log/slog"
+	"maps"
 	"net/http"
-	"net/http/httputil"
-	_ "net/http/pprof"
-	"net/url"
+	"net/http/pprof"
 	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
+	"os/signal"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
-	coreset "github.com/corazawaf/coraza-coreruleset/v4"
 	"github.com/corazawaf/coraza/v3"
-	"github.com/corazawaf/coraza/v3/debuglog"
-	"github.com/fsnotify/fsnotify"
-	"gopkg.in/yaml.v3"
 )
 
-// Config represents the server configuration
-type Config struct {
-	Server struct {
-		Listen string `yaml:"listen"`
-	} `yaml:"server"`
-
-	Locations []struct {
-		Path      string `yaml:"path"`
-		ProxyPass string `yaml:"proxy_pass"`
-		RateLimit struct {
-			RequestsPerSecond int `yaml:"requests_per_second"`
-			Burst             int `yaml:"burst"`
-		} `yaml:"rate_limit"`
-	} `yaml:"locations"`
-
-	WAF struct {
-		Enabled         bool   `yaml:"enabled"`
-		CustomRulesPath string `yaml:"custom_rules_path"`
-	} `yaml:"waf"`
-}
-
-// RateLimiter implements a simple token bucket rate limiter
-type RateLimiter struct {
-	tokens         int
-	capacity       int
-	refillRate     int
-	lastRefillTime time.Time
-	mu             chan struct{} // Simple mutex using a channel
-}
-
-// NewRateLimiter creates a new rate limiter with the given capacity and refill rate
-func NewRateLimiter(requestsPerSecond, burst int) *RateLimiter {
-	return &RateLimiter{
-		tokens:         burst,
-		capacity:       burst,
-		refillRate:     requestsPerSecond,
-		lastRefillTime: time.Now(),
-		mu:             make(chan struct{}, 1),
-	}
-}
-
-// Allow checks if a request should be allowed based on the rate limit
-func (l *RateLimiter) Allow() bool {
-	l.mu <- struct{}{}        // Acquire lock
-	defer func() { <-l.mu }() // Release lock
-
-	now := time.Now()
-	elapsed := now.Sub(l.lastRefillTime)
-	l.lastRefillTime = now
-
-	// Refill tokens based on elapsed time
-	newTokens := int(float64(l.refillRate) * elapsed.Seconds())
-	if newTokens > 0 {
-		l.tokens = min(l.capacity, l.tokens+newTokens)
-	}
-
-	if l.tokens > 0 {
-		l.tokens--
-		return true
-	}
-
-	return false
-}
-
-// Global map of path prefixes to rate limiters
-var rateLimiters = make(map[string]*RateLimiter)
+// version is set at build time by goreleaser (-X main.version=…).
+var version = "dev"
 
 func main() {
-	// Parse command line arguments
+	os.Exit(run())
+}
+
+func run() int {
 	configPath := flag.String("config", "/etc/lugh/config.yaml", "Path to configuration file")
+	check := flag.Bool("check", false, "Check the configuration (WAF rules and certificates included) and exit")
+	showVersion := flag.Bool("version", false, "Print the version and exit")
 	flag.Parse()
 
-	// Load configuration
+	if *showVersion {
+		fmt.Println("lugh", version)
+		return 0
+	}
+
 	config, err := loadConfig(*configPath)
 	if err != nil {
-		log.Fatalf("Failed to load configuration: %v", err)
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 
-	// Set up rate limiters for each location
-	for _, location := range config.Locations {
-		rateLimiters[location.Path] = NewRateLimiter(
-			location.RateLimit.RequestsPerSecond,
-			location.RateLimit.Burst,
-		)
-	}
+	level := new(slog.LevelVar)
+	slog.SetDefault(newLogger(config.Server, level))
 
-	// Initialize WAF if enabled
-	var waf coraza.WAF
-	if config.WAF.Enabled {
-		waf, err = initializeWAF(config.WAF.CustomRulesPath)
-		if err != nil {
-			log.Fatalf("Failed to initialize WAF: %v", err)
-		}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-		// Watch custom rules directory for changes if specified
-		if config.WAF.CustomRulesPath != "" {
-			go watchRulesDirectory(config.WAF.CustomRulesPath, &waf)
-		}
-	}
-
-	go func() {
-		log.Println("Starting pprof on :6060")
-		if err := http.ListenAndServe("localhost:6060", nil); err != nil {
-			log.Printf("pprof server error: %v", err)
-		}
-	}()
-
-	// Create a new HTTP server
-	server := &http.Server{
-		Addr:    config.Server.Listen,
-		Handler: createProxyHandler(config, waf),
-	}
-
-	// Start the server
-	log.Printf("Lugh proxy server starting on %s", config.Server.Listen)
-	log.Fatal(server.ListenAndServe())
-}
-
-// loadConfig loads the configuration from the specified file
-func loadConfig(path string) (Config, error) {
-	var config Config
-
-	data, err := os.ReadFile(path)
+	m := newMetrics()
+	current, err := newRuntime(ctx, config, m)
 	if err != nil {
-		return config, fmt.Errorf("error reading config file: %w", err)
+		slog.Error("startup", "err", err)
+		return 1
+	}
+	if *check {
+		fmt.Println("configuration OK")
+		return 0
 	}
 
-	err = yaml.Unmarshal(data, &config)
-	if err != nil {
-		return config, fmt.Errorf("error parsing config file: %w", err)
-	}
+	var active atomic.Pointer[runtime]
+	active.Store(current)
+	m.addCollector(func(e *expo) { active.Load().collect(e) })
 
-	return config, nil
-}
+	servers := newServers(config.Server, &active)
 
-// initializeWAF sets up the Coraza WAF with core rule set and custom rules
-func initializeWAF(customRulesPath string) (coraza.WAF, error) {
-	// Create a WAF configuration
-	wafConfig := coraza.NewWAFConfig()
+	serveErr := make(chan error, len(servers.all()))
+	slog.Info("lugh starting", "version", version)
+	servers.start(serveErr)
 
-	// Set up logger
-	logger := debuglog.Default()
-	wafConfig = wafConfig.WithDebugLogger(logger)
-
-	// Enable request and response body processing
-	wafConfig = wafConfig.WithRequestBodyAccess().WithResponseBodyAccess()
-
-	// Set appropriate limits for body processing
-	wafConfig = wafConfig.WithRequestBodyLimit(10 * 1024 * 1024)  // 10MB
-	wafConfig = wafConfig.WithResponseBodyLimit(10 * 1024 * 1024) // 10MB
-
-	// Set MIME types for response body processing
-	wafConfig = wafConfig.WithResponseBodyMimeTypes([]string{
-		"text/html",
-		"text/xml",
-		"text/plain",
-		"application/json",
-		"application/xml",
-		"application/javascript",
-		"application/xhtml+xml",
-	})
-
-	// Set up directives from core rule set
-	directives := `
-	# Include Coraza recommended configuration
-	Include @coraza.conf-recommended
-	
-	# Include CRS setup configuration
-	Include @crs-setup.conf.example
-	
-	# Include OWASP CRS rules
-	Include @owasp_crs/*.conf
-	`
-
-	// Use CRS filesystem
-	wafConfig = wafConfig.WithDirectives(directives).WithRootFS(coreset.FS)
-
-	// Load custom rules if path is provided
-	if customRulesPath != "" {
-		// Prepare include directives for custom rules
-		var customDirectives strings.Builder
-		files, err := filepath.Glob(filepath.Join(customRulesPath, "*.conf"))
-		if err == nil && len(files) > 0 {
-			for _, file := range files {
-				customDirectives.WriteString(fmt.Sprintf("Include %s\n", file))
+	var admin *http.Server
+	if addr := *config.Server.AdminListen; addr != "" {
+		admin = newAdminServer(addr, m)
+		go func() {
+			slog.Info("admin listening (pprof, /metrics, /healthz)", "listen", addr)
+			if err := admin.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("admin server", "err", err)
 			}
-
-			// Append custom directives to the configuration
-			wafConfig = wafConfig.WithDirectives(customDirectives.String())
-		}
+		}()
 	}
 
-	// Initialize WAF
-	waf, err := coraza.NewWAF(wafConfig)
-	if err != nil {
-		return nil, fmt.Errorf("error initializing WAF: %w", err)
-	}
-
-	return waf, nil
-}
-
-// watchRulesDirectory monitors the custom rules directory for changes and reloads rules
-func watchRulesDirectory(rulesPath string, waf *coraza.WAF) {
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		log.Printf("Error setting up file watcher: %v", err)
-		return
-	}
-	defer watcher.Close()
-
-	err = watcher.Add(rulesPath)
-	if err != nil {
-		log.Printf("Error watching rules directory: %v", err)
-		return
-	}
-
-	log.Printf("Watching for changes in custom rules directory: %s", rulesPath)
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
 
 	for {
 		select {
-		case event, ok := <-watcher.Events:
-			if !ok {
-				return
+		case err := <-serveErr:
+			if !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("server", "err", err)
+				return 1
 			}
-			if event.Op&(fsnotify.Write|fsnotify.Create) != 0 && filepath.Ext(event.Name) == ".conf" {
-				log.Printf("Detected changes in %s, reloading rules", event.Name)
+			return 0
 
-				// Reload WAF with updated rules
-				newWAF, err := initializeWAF(rulesPath)
-				if err != nil {
-					log.Printf("Failed to reload WAF rules: %v", err)
-					continue
-				}
+		case <-hup:
+			next, err := reload(ctx, *configPath, config, level, m)
+			m.reload(err == nil)
+			if err != nil {
+				slog.Error("config not reloaded; keeping the running configuration", "err", err)
+				continue
+			}
+			old := active.Swap(next.rt)
+			config = next.config
+			old.close()
+			slog.Info("config reloaded")
 
-				// Atomically replace WAF
-				*waf = newWAF
-				log.Printf("WAF rules reloaded successfully")
+		case <-ctx.Done():
+			stop() // a second signal now kills the process
+			timeout := config.Server.ShutdownTimeout
+			slog.Info("shutting down", "timeout", timeout)
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			if admin != nil {
+				_ = admin.Shutdown(shutdownCtx)
 			}
-		case err, ok := <-watcher.Errors:
-			if !ok {
-				return
-			}
-			log.Printf("Watcher error: %v", err)
+			servers.shutdown(shutdownCtx)
+			active.Load().close()
+			return 0
 		}
 	}
 }
 
-// createProxyHandler creates the HTTP handler for the proxy
-func createProxyHandler(config Config, waf coraza.WAF) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Debug log
-		log.Printf("Handling request for path: %s", r.URL.Path)
+// servers are the public listeners: plain HTTP, and HTTPS when TLS is configured. Both read the
+// active runtime on every request, so a reload changes what they do without restarting them.
+type servers struct {
+	plain  *http.Server
+	secure *http.Server // nil without TLS
+}
 
-		// Find the matching location for the request path
-		var targetLocation *struct {
-			Path      string `yaml:"path"`
-			ProxyPass string `yaml:"proxy_pass"`
-			RateLimit struct {
-				RequestsPerSecond int `yaml:"requests_per_second"`
-				Burst             int `yaml:"burst"`
-			} `yaml:"rate_limit"`
+func newServers(cfg ServerConfig, active *atomic.Pointer[runtime]) *servers {
+	s := &servers{
+		plain: newPublicServer(cfg.Listen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.Load().plain.ServeHTTP(w, r)
+		})),
+	}
+	if cfg.TLS != nil {
+		s.secure = newPublicServer(cfg.TLS.Listen, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			active.Load().secure.ServeHTTP(w, r)
+		}))
+		s.secure.TLSConfig = newTLSConfig(cfg.TLS, func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return active.Load().certs.get(hello)
+		})
+	}
+	return s
+}
+
+// newPublicServer is a listener facing clients. Headers must arrive promptly (slow-header
+// attacks, and the TLS handshake shares that deadline); the body has its own deadline
+// (server.body_read_timeout); there is none on the response, because event streams and long
+// polls stay open for minutes.
+func newPublicServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+	}
+}
+
+func (s *servers) all() []*http.Server {
+	if s.secure == nil {
+		return []*http.Server{s.plain}
+	}
+	return []*http.Server{s.plain, s.secure}
+}
+
+func (s *servers) start(errs chan<- error) {
+	go func() {
+		slog.Info("listening (http)", "listen", s.plain.Addr)
+		errs <- s.plain.ListenAndServe()
+	}()
+	if s.secure != nil {
+		go func() {
+			slog.Info("listening (https)", "listen", s.secure.Addr)
+			errs <- s.secure.ListenAndServeTLS("", "") // certificates come from TLSConfig.GetCertificate
+		}()
+	}
+}
+
+// shutdown stops every listener at once, waiting until ctx ends for requests in flight, then
+// closing what's left: event streams and long polls never finish on their own.
+func (s *servers) shutdown(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, srv := range s.all() {
+		wg.Go(func() {
+			if err := srv.Shutdown(ctx); err != nil {
+				slog.Warn("closing connections still open after the shutdown timeout", "listen", srv.Addr, "err", err)
+				_ = srv.Close()
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// runtime is everything built from one version of the configuration.
+type runtime struct {
+	proxy  *proxy
+	plain  http.Handler // what the plain HTTP listener serves
+	secure http.Handler // what the HTTPS listener serves
+	certs  *certStore   // nil without TLS
+	cancel context.CancelFunc
+}
+
+func (rt *runtime) close() {
+	rt.cancel()
+	rt.proxy.close()
+}
+
+// collect writes the gauges that belong to this version of the configuration.
+func (rt *runtime) collect(e *expo) {
+	if expiries := rt.certs.expiries(); len(expiries) > 0 {
+		e.help("lugh_tls_certificate_expiry_timestamp_seconds", "gauge", "When each certificate expires, as a Unix time, by its first name.")
+		for _, name := range slices.Sorted(maps.Keys(expiries)) {
+			e.sample("lugh_tls_certificate_expiry_timestamp_seconds", labels("name", name), float64(expiries[name].Unix()))
 		}
-
-		// First try exact match (with trailing slash normalization)
-		for i, location := range config.Locations {
-			if r.URL.Path == location.Path {
-				targetLocation = &config.Locations[i]
-				log.Printf("Found exact path match: %s", location.Path)
-				break
+	}
+	e.help("lugh_backend_up", "gauge", "Whether a backend is taking requests (1) or marked down by health checks (0).")
+	for _, r := range rt.proxy.router.all {
+		for _, b := range r.pool.backends {
+			up := 0.0
+			if b.healthy.Load() {
+				up = 1
 			}
-			// Also check for trailing slash variants
-			if strings.TrimSuffix(r.URL.Path, "/") == strings.TrimSuffix(location.Path, "/") &&
-				r.URL.Path != "/" && location.Path != "/" {
-				targetLocation = &config.Locations[i]
-				log.Printf("Found trailing slash normalized match: %s matches %s", r.URL.Path, location.Path)
-				break
-			}
+			e.sample("lugh_backend_up", labels("location", r.name, "backend", b.url.Host), up)
 		}
-
-		// If no exact match, try prefix match
-		if targetLocation == nil {
-			for i, location := range config.Locations {
-				if location.Path != "/" &&
-					len(r.URL.Path) >= len(location.Path) &&
-					r.URL.Path[:len(location.Path)] == location.Path {
-					targetLocation = &config.Locations[i]
-					log.Printf("Found prefix path match: %s", location.Path)
-					break
-				}
-			}
+	}
+	e.help("lugh_rate_limit_tracked_clients", "gauge", "Client addresses with a per-ip bucket, by location.")
+	for _, r := range rt.proxy.router.all {
+		if r.perIP != nil {
+			e.sample("lugh_rate_limit_tracked_clients", labels("location", r.name), float64(r.perIP.len()))
 		}
+	}
+}
 
-		// Check if this is a Vite asset request based on Referer header or path patterns
-		if targetLocation == nil || targetLocation.Path == "/" {
-			// Check if it's a Vite-specific path
-			isViteAsset := strings.HasPrefix(r.URL.Path, "/@") ||
-				strings.HasPrefix(r.URL.Path, "/src/") ||
-				strings.HasPrefix(r.URL.Path, "/node_modules/") ||
-				r.URL.Path == "/vite.svg" ||
-				strings.Contains(r.URL.Path, ".js") ||
-				strings.Contains(r.URL.Path, ".css")
+func newRuntime(parent context.Context, config Config, m *metricsRegistry) (*runtime, error) {
+	certs, err := loadCertificates(config.Server.TLS)
+	if err != nil {
+		return nil, err
+	}
 
-			// Check referer header
-			referer := r.Header.Get("Referer")
-			if isViteAsset && referer != "" {
-				refURL, err := url.Parse(referer)
-				if err == nil && strings.HasPrefix(refURL.Path, "/app") {
-					// This is an asset request from /app, route it to the app location
-					for i, location := range config.Locations {
-						if location.Path == "/app" {
-							targetLocation = &config.Locations[i]
-							log.Printf("Routing Vite asset %s to /app based on referer", r.URL.Path)
-							break
-						}
-					}
-				}
-			}
-		}
+	ctx, cancel := context.WithCancel(parent)
 
-		// If still no match, use root location if available
-		if targetLocation == nil {
-			for i, location := range config.Locations {
-				if location.Path == "/" {
-					targetLocation = &config.Locations[i]
-					log.Printf("Using root path as fallback")
-					break
-				}
-			}
-		}
-
-		// If no matching location found
-		if targetLocation == nil {
-			if len(config.Locations) > 0 {
-				targetLocation = &config.Locations[0]
-				log.Printf("No match found, using first location: %s", targetLocation.Path)
-			} else {
-				log.Printf("No locations configured")
-				http.Error(w, "No proxy configuration available", http.StatusInternalServerError)
-				return
-			}
-		}
-
-		// Apply rate limiting
-		if limiter, ok := rateLimiters[targetLocation.Path]; ok {
-			if !limiter.Allow() {
-				http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-				return
-			}
-		}
-
-		// Apply WAF if enabled
-		if config.WAF.Enabled && waf != nil {
-			tx := waf.NewTransaction()
-			defer func() {
-				if tx != nil {
-					tx.ProcessLogging()
-				}
-			}()
-
-			// Process connection
-			clientIP, clientPort, err := net.SplitHostPort(r.RemoteAddr)
-			if err != nil {
-				clientIP = r.RemoteAddr
-				clientPort = "0"
-			}
-
-			serverIP, serverPort, err := net.SplitHostPort(r.Host)
-			if err != nil {
-				serverIP = r.Host
-				serverPort = "80"
-				if r.TLS != nil {
-					serverPort = "443"
-				}
-			}
-
-			cPort, _ := strconv.Atoi(clientPort)
-			sPort, _ := strconv.Atoi(serverPort)
-
-			tx.ProcessConnection(clientIP, cPort, serverIP, sPort)
-
-			// Process URI and request headers
-			tx.ProcessURI(r.URL.String(), r.Method, r.Proto)
-
-			// Process request headers
-			for name, values := range r.Header {
-				for _, value := range values {
-					tx.AddRequestHeader(name, value)
-				}
-			}
-
-			// Process request headers
-			tx.ProcessRequestHeaders()
-
-			// Process request body if present
-			if r.Body != nil && r.ContentLength > 0 {
-				// We need to read the body without consuming it
-				bodyBytes, err := io.ReadAll(r.Body)
-				if err == nil {
-					// Restore the body for the proxy
-					r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-					// Process the request body with WAF - first write the body
-					_, _, err := tx.WriteRequestBody(bodyBytes)
-					if err != nil {
-						log.Printf("Error writing request body: %v", err)
-					}
-
-					// Then process it
-					interruption, err := tx.ProcessRequestBody()
-					if err != nil {
-						log.Printf("Error processing request body: %v", err)
-					}
-
-					// Check for body interruption
-					if interruption != nil {
-						log.Printf("WAF blocked request during body processing: %d", interruption.Status)
-						http.Error(w, "Request blocked by WAF", interruption.Status)
-						return
-					}
-				} else {
-					log.Printf("Error reading request body: %v", err)
-				}
-			}
-
-			// Check for interruption
-			interruption := tx.Interruption()
-			if interruption != nil {
-				log.Printf("WAF blocked request: %d", interruption.Status)
-				http.Error(w, "Request blocked by WAF", int(interruption.Status))
-				return
-			}
-		}
-
-		// Set up target URL for proxy
-		targetURL, err := url.Parse(targetLocation.ProxyPass)
+	holder := newWAFHolder(nil)
+	if config.WAF.Enabled {
+		build := func() (coraza.WAF, error) { return initializeWAF(config.WAF, config.Server.MaxBodyBytes) }
+		waf, err := build()
 		if err != nil {
-			log.Printf("Invalid proxy target: %s - %v", targetLocation.ProxyPass, err)
-			http.Error(w, "Invalid proxy target", http.StatusInternalServerError)
-			return
+			cancel()
+			return nil, err
 		}
-
-		// Create reverse proxy
-		proxy := httputil.NewSingleHostReverseProxy(targetURL)
-
-		// Log the proxy target
-		log.Printf("Proxying to: %s (location path: %s)", targetURL.String(), targetLocation.Path)
-
-		// Set up custom director to modify the request before sending
-		originalDirector := proxy.Director
-		proxy.Director = func(req *http.Request) {
-			// Log original path
-			originalPath := req.URL.Path
-
-			originalDirector(req)
-
-			// For paths that match the location exactly (without trailing slash), add the trailing slash
-			if targetLocation.Path != "/" && req.URL.Path == targetLocation.Path && !strings.HasSuffix(req.URL.Path, "/") {
-				req.URL.Path = req.URL.Path + "/"
-				log.Printf("Adding trailing slash: %s -> %s", originalPath, req.URL.Path)
-			}
-
-			// Log final request URL
-			log.Printf("Final request URL: %s", req.URL.String())
-
-			// Set the Host header to match the backend
-			req.Host = targetURL.Host
-			req.Header.Set("Host", targetURL.Host)
-			log.Printf("Setting Host header to: %s (was: %s)", targetURL.Host, r.Host)
-
-			// Set additional headers like nginx does
-			req.Header.Set("X-Real-IP", r.RemoteAddr)
-			req.Header.Set("X-Forwarded-Proto", r.URL.Scheme)
-			req.Header.Set("X-Forwarded-Host", r.Host)
-
-			// Forward the Origin header
-			if origin := r.Header.Get("Origin"); origin != "" {
-				req.Header.Set("Origin", origin)
-			}
-
-			// Forward cookies
-			if cookies := r.Header.Get("Cookie"); cookies != "" {
-				req.Header.Set("Cookie", cookies)
-			}
-
-			// Handle WebSocket upgrade requests
-			if r.Header.Get("Upgrade") == "websocket" {
-				// Forward the Connection and Upgrade headers
-				req.Header.Set("Connection", "Upgrade")
-				req.Header.Set("Upgrade", "websocket")
-				
-				// Forward WebSocket-specific headers
-				for _, h := range []string{
-					"Sec-WebSocket-Version",
-					"Sec-WebSocket-Key",
-					"Sec-WebSocket-Extensions",
-					"Sec-WebSocket-Protocol",
-				} {
-					if v := r.Header.Get(h); v != "" {
-						req.Header.Set(h, v)
-					}
-				}
-				
-				log.Printf("WebSocket upgrade detected for %s", req.URL.String())
-			}
+		holder.Store(waf)
+		if config.WAF.CustomRulesPath != "" {
+			go watchRules(ctx, config.WAF.CustomRulesPath, build, holder)
 		}
+	}
 
-		// Serve the request through the proxy
-		proxy.ServeHTTP(w, r)
+	p, err := newProxy(config, holder, m)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	p.startHealthChecks(ctx)
+
+	rt := &runtime{proxy: p, certs: certs, cancel: cancel, plain: plainHandler(config.Server, certs, p), secure: p}
+	if t := config.Server.TLS; t != nil {
+		rt.secure = withHSTS(p, t.HSTSMaxAge)
+	}
+	return rt, nil
+}
+
+type reloaded struct {
+	rt     *runtime
+	config Config
+}
+
+// reload builds a runtime from the configuration file as it is now. Settings that belong to the
+// listeners or the log output can't change without a restart; those are kept and a warning logged.
+func reload(ctx context.Context, path string, running Config, level *slog.LevelVar, m *metricsRegistry) (reloaded, error) {
+	config, err := loadConfig(path)
+	if err != nil {
+		return reloaded{}, err
+	}
+	keepRestartOnlySettings(&config, running)
+
+	rt, err := newRuntime(ctx, config, m)
+	if err != nil {
+		return reloaded{}, err
+	}
+	setLevel(level, config.Server.Debug)
+	return reloaded{rt: rt, config: config}, nil
+}
+
+// keepRestartOnlySettings puts back the running values of settings bound to the listeners or the
+// log output, warning if the file changed them.
+func keepRestartOnlySettings(config *Config, running Config) {
+	n, r := &config.Server, running.Server
+	changed := n.Listen != r.Listen || *n.AdminListen != *r.AdminListen || n.LogFormat != r.LogFormat ||
+		(n.TLS == nil) != (r.TLS == nil) ||
+		(n.TLS != nil && r.TLS != nil && (n.TLS.Listen != r.TLS.Listen || n.TLS.MinVersion != r.TLS.MinVersion))
+	if !changed {
+		return
+	}
+	slog.Warn("listen, admin_listen, log_format, and whether TLS is on (with its listen and min_version), " +
+		"only change on restart; keeping the running values")
+	n.Listen, n.AdminListen, n.LogFormat = r.Listen, r.AdminListen, r.LogFormat
+	switch {
+	case r.TLS == nil:
+		n.TLS = nil
+	case n.TLS == nil:
+		n.TLS = r.TLS
+	default:
+		n.TLS.Listen, n.TLS.MinVersion = r.TLS.Listen, r.TLS.MinVersion
+	}
+}
+
+func newLogger(cfg ServerConfig, level *slog.LevelVar) *slog.Logger {
+	setLevel(level, cfg.Debug)
+	opts := &slog.HandlerOptions{Level: level}
+	if cfg.LogFormat == "json" {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
+}
+
+func setLevel(level *slog.LevelVar, debug bool) {
+	if debug {
+		level.Set(slog.LevelDebug)
+	} else {
+		level.Set(slog.LevelInfo)
+	}
+}
+
+// newAdminServer serves pprof, metrics and a liveness check, on their own listener so none of
+// them is ever reachable through the proxy.
+func newAdminServer(addr string, m *metricsRegistry) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m)
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = w.Write([]byte("ok\n"))
 	})
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 }
