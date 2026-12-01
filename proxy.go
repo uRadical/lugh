@@ -75,6 +75,7 @@ func newProxy(cfg Config, waf *wafHolder, m *metricsRegistry) (*proxy, error) {
 			pool:          pool,
 			healthCheck:   loc.HealthCheck,
 			wafExclusions: loc.WAF.ExcludeRules,
+			wafBody:       loc.WAF.inspectBody(),
 		}
 		if rl := loc.RateLimit; rl.RequestsPerSecond > 0 {
 			r.global = NewRateLimiter(rl.RequestsPerSecond, rl.Burst)
@@ -188,7 +189,7 @@ func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if waf := p.waf.Load(); waf != nil {
-		blocked, finish := inspect(waf, out, r, client, rt.wafExclusions, func() { p.metrics.wafBlock(rt.name) })
+		blocked, finish := inspect(waf, out, r, client, rt.wafExclusions, rt.wafBody, func() { p.metrics.wafBlock(rt.name) })
 		defer finish()
 		if blocked {
 			return

@@ -194,7 +194,16 @@ type LocationWAF struct {
 	// ExcludeRules are rule IDs, or inclusive ranges ("942100-942199"), skipped for this
 	// location only, on top of waf.exclude_rules.
 	ExcludeRules []ruleRange `yaml:"exclude_rules"`
+
+	// InspectBody, if false, keeps request bodies away from the WAF for this location: the URL
+	// and headers are still checked, the body goes to the backend unread. For a JSON API that
+	// validates its own input, where the Core Rule Set costs megabytes per request (every value
+	// through every rule and its transformations) and misreads data such as base64 pictures.
+	InspectBody *bool `yaml:"inspect_body"`
 }
+
+// inspectBody is whether the WAF reads this location's request bodies: yes unless turned off.
+func (w LocationWAF) inspectBody() bool { return w.InspectBody == nil || *w.InspectBody }
 
 // RateLimitConfig limits requests to one location.
 //

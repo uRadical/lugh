@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/acme"
 )
@@ -277,6 +278,86 @@ func TestWAFExcludeRulesPerLocation(t *testing.T) {
 	}
 	if w := get(t, p, "bingo.test", "/rooms"+sqli); w.Code != http.StatusForbidden {
 		t.Errorf("other location: %d, want 403", w.Code)
+	}
+}
+
+func TestWAFInspectBodyPerLocation(t *testing.T) {
+	off := false
+	p := wafProxy(t, crsWAF(t, WAFSettings{}),
+		LocationConfig{Path: "/api", WAF: LocationWAF{InspectBody: &off}},
+		LocationConfig{Path: "/"},
+	)
+	// A book theme as the host application sends it: a picture as a data URL, which the rule set
+	// reads as command injection, XSS and a PHP data: attack.
+	body := `{"looks":[{"background":"data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEAYABgAAD/2wBD"}]}`
+	post := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPut, "http://bingo.test"+path, strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("User-Agent", "Mozilla/5.0")
+		r.Header.Set("Accept", "*/*")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, r)
+		return w
+	}
+	if w := post("/api/v2/rooms/K7Q2M/looks"); w.Code != http.StatusOK || w.Body.String() != body {
+		t.Errorf("body not inspected: %d %q, want 200 and the body passed on whole", w.Code, w.Body.String())
+	}
+	if w := post("/rooms/looks"); w.Code != http.StatusForbidden {
+		t.Errorf("body inspected: %d, want 403", w.Code)
+	}
+	// The URL is still checked where the body isn't.
+	if w := get(t, p, "bingo.test", "/api/rooms"+sqli); w.Code != http.StatusForbidden {
+		t.Errorf("URL on a location without body inspection: %d, want 403", w.Code)
+	}
+}
+
+// An event stream must not hold its WAF transaction (and everything its rules cached) open for as
+// long as it lasts: the transaction is finished, and its matches logged, before the response is.
+func TestWAFReleasesTransactionBeforeResponse(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	started := make(chan struct{}, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		started <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(backend.Close)
+
+	config := Config{Locations: []LocationConfig{{Path: "/", ProxyPass: backend.URL}}}
+	config.applyDefaults()
+	p, err := newProxy(config, crsWAF(t, WAFSettings{}), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.close)
+	front := httptest.NewServer(p)
+	t.Cleanup(front.Close)
+
+	logs := captureLogs(t)
+	// A numeric Host (the test server's 127.0.0.1) scores below the blocking threshold, so
+	// finishing the transaction logs rule 920350.
+	req, _ := http.NewRequest(http.MethodGet, front.URL+"/events", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	<-started
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(logs.String(), "920350") {
+		if time.Now().After(deadline) {
+			t.Fatalf("stream still open and its WAF transaction not finished; logs:\n%s", logs.String())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -186,19 +187,28 @@ type detectionOnly interface {
 }
 
 // inspect runs the request's headers and body past the WAF. It answers the request and returns
-// blocked=true if the WAF stops it. finish must be called once the request has been served: it
-// logs what the rules matched, and the body the backend reads may be the WAF's buffered copy,
-// which finish releases. exclusions are rules skipped for this request's location. onBlock is
-// called when a rule interrupts the request.
-func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP string, exclusions []ruleRange, onBlock func()) (blocked bool, finish func()) {
+// blocked=true if the WAF stops it. finish must be called once the request has been served: the
+// body the backend reads may be the WAF's buffered copy, which finish releases. exclusions are
+// rules skipped for this request's location; body is whether the WAF reads the request body.
+// onBlock is called when a rule interrupts the request.
+//
+// The transaction is closed as soon as nothing needs it, rather than when the response ends: lugh
+// never inspects responses, and an event stream or a long poll would otherwise hold a transaction,
+// and every value its rules cached, for as long as the connection stays open. A room of phones
+// holding streams all night held hundreds of megabytes that way. Only a request whose body the
+// backend reads from the WAF's buffer keeps its transaction until finish.
+func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP string, exclusions []ruleRange, body bool, onBlock func()) (blocked bool, finish func()) {
 	tx := waf.NewTransaction()
 	var interruption *types.Interruption
+	var once sync.Once
 	finish = func() {
-		tx.ProcessLogging()
-		logMatches(tx, interruption, r, clientIP)
-		if err := tx.Close(); err != nil {
-			slog.Warn("WAF transaction close", "err", err)
-		}
+		once.Do(func() {
+			tx.ProcessLogging()
+			logMatches(tx, interruption, r, clientIP)
+			if err := tx.Close(); err != nil {
+				slog.Warn("WAF transaction close", "err", err)
+			}
+		})
 	}
 
 	if len(exclusions) > 0 {
@@ -262,7 +272,8 @@ func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP st
 
 	// Every body, chunked ones included: skipping bodies without a Content-Length would let
 	// anything through the WAF by leaving it off.
-	if hasBody(r) && tx.IsRequestBodyAccessible() {
+	buffered := false
+	if body && hasBody(r) && tx.IsRequestBodyAccessible() {
 		it, _, err := tx.ReadRequestBodyFrom(r.Body)
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -276,7 +287,7 @@ func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP st
 		if it != nil {
 			return block(it)
 		}
-		buffered, err := tx.RequestBodyReader()
+		held, err := tx.RequestBodyReader()
 		if err != nil {
 			slog.Error("WAF body buffer", "err", err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
@@ -286,7 +297,8 @@ func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP st
 		r.Body = struct {
 			io.Reader
 			io.Closer
-		}{io.MultiReader(buffered, r.Body), r.Body}
+		}{io.MultiReader(held, r.Body), r.Body}
+		buffered = true
 	}
 
 	// Phase 2 runs here, with or without a body; most of the rule set lives in it.
@@ -296,6 +308,10 @@ func inspect(waf coraza.WAF, w http.ResponseWriter, r *http.Request, clientIP st
 	}
 	if it != nil {
 		return block(it)
+	}
+	if !buffered {
+		// Nothing the backend reads belongs to the transaction: release it now.
+		finish()
 	}
 	return false, finish
 }

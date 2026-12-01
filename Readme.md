@@ -173,6 +173,9 @@ the backend with a trailing slash (`/app/`).
   address (a venue or an office behind NAT), so set it well above what a crowd behind one address needs: it is a
   backstop against one abusive source, not a fairness rule. Fairness between users belongs in the backend.
 - `waf.exclude_rules`: WAF rules skipped for this location only (see below).
+- `waf.inspect_body`: `false` keeps request bodies away from the WAF here; the URL and headers are still checked.
+  For a JSON API that validates its own input: the rule set runs every value through every rule and its
+  transformations, which costs megabytes per request, and misreads data such as base64 pictures as attacks.
 - `compress`: `false` turns `server.compression` off for this location.
 
 Requests over a limit get `429 Too Many Requests` with `Retry-After`.

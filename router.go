@@ -23,6 +23,8 @@ type route struct {
 	healthCheck *HealthCheckConfig
 	// wafExclusions are rules the WAF skips for this location.
 	wafExclusions []ruleRange
+	// wafBody is whether the WAF reads request bodies here.
+	wafBody bool
 }
 
 // router picks a location for each request: first the host's locations (an exact name, then the
