@@ -281,6 +281,56 @@ func TestWAFExcludeRulesPerLocation(t *testing.T) {
 	}
 }
 
+// Custom rules are read from waf.custom_rules_path on disk. They used to be Included, which opened
+// the path in the WAF's embedded rule-set filesystem and failed, so any rules file stopped lugh
+// starting. Both kinds of custom rule are checked: one that blocks, and one that takes a target
+// away from the Core Rule Set (the load balancer's cookies, which are random and sometimes look
+// like a command).
+func TestWAFLoadsCustomRulesFromDisk(t *testing.T) {
+	if testing.Short() {
+		t.Skip("compiles the Core Rule Set")
+	}
+	dir := t.TempDir()
+	rules := `SecRule REQUEST_HEADERS:User-Agent "@contains evilbot" "id:10000,phase:1,deny,status:403,log,msg:'evilbot'"
+SecRuleUpdateTargetByTag "OWASP_CRS" "!REQUEST_COOKIES:AWSALB"
+`
+	if err := os.WriteFile(filepath.Join(dir, "custom.conf"), []byte(rules), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settings := WAFSettings{Enabled: true, CustomRulesPath: dir}
+	config := Config{WAF: settings}
+	config.applyDefaults() // block mode, paranoia 1, threshold 5, as a config file gets
+	waf, err := initializeWAF(config.WAF, defaultMaxBodyBytes)
+	if err != nil {
+		t.Fatalf("a rules file on disk: %v", err)
+	}
+	p := wafProxy(t, newWAFHolder(waf), LocationConfig{Path: "/"})
+
+	send := func(ua, cookie string) int {
+		r := httptest.NewRequest(http.MethodGet, "http://bingo.test/api/v2/rooms/K7Q2M/me", nil)
+		r.Header.Set("User-Agent", ua)
+		r.Header.Set("Accept", "*/*")
+		if cookie != "" {
+			r.Header.Set("Cookie", cookie)
+		}
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := send("evilbot/1.0", ""); code != http.StatusForbidden {
+		t.Errorf("the custom deny rule: %d, want 403", code)
+	}
+	// A real AWSALB value, random base64, that rule 932250 reads as a shell command: one of 2,000
+	// random values tried, 2026-12-02, blocked exactly like this.
+	attack := "Wfo+tZJ5HbCO3PBvbUoVr3fiLTbwjWMVjGRRekuinblInPLMO/qgJueoAKCKSswphxcoKLaVBgyS/q7/QFZwXuDjXUfFscjDSGkhQODHznCxxN5je0zbtoWNsF/fD"
+	if code := send("Mozilla/5.0", "other="+attack); code != http.StatusForbidden {
+		t.Errorf("an attack in an ordinary cookie: %d, want 403", code)
+	}
+	if code := send("Mozilla/5.0", "AWSALB="+attack); code != http.StatusOK {
+		t.Errorf("the same value in the excluded AWSALB cookie: %d, want 200", code)
+	}
+}
+
 func TestWAFInspectBodyPerLocation(t *testing.T) {
 	off := false
 	p := wafProxy(t, crsWAF(t, WAFSettings{}),

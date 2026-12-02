@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -102,17 +103,21 @@ func initializeWAFWithSetup(settings WAFSettings, maxBody int64, setup string) (
 	}
 	wafConfig = wafConfig.WithDirectives(directives).WithRootFS(coreset.FS)
 
+	// The custom rules are read here and handed over as text, not Included: the WAF's root
+	// filesystem is the embedded Core Rule Set (WithRootFS above), and an Include of a path on disk
+	// is opened in it and fails ("failed to readfile: … invalid argument"), so any rules file at all
+	// stopped lugh starting.
 	if settings.CustomRulesPath != "" {
 		files, err := filepath.Glob(filepath.Join(settings.CustomRulesPath, "*.conf"))
 		if err != nil {
 			return nil, fmt.Errorf("custom rules: %w", err)
 		}
-		var custom strings.Builder
 		for _, file := range files {
-			fmt.Fprintf(&custom, "Include %s\n", file)
-		}
-		if custom.Len() > 0 {
-			wafConfig = wafConfig.WithDirectives(custom.String())
+			text, err := os.ReadFile(file)
+			if err != nil {
+				return nil, fmt.Errorf("custom rules: %w", err)
+			}
+			wafConfig = wafConfig.WithDirectives(string(text))
 		}
 	}
 
